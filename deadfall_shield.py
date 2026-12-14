@@ -20,6 +20,8 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 import ast
 import ctypes
 import difflib
@@ -2632,9 +2634,45 @@ def filter_findings_by_severity(findings: list[dict[str, Any]], min_severity: st
     return [f for f in findings if SEVERITY_ORDER.get(f["severity"], 0) >= threshold]
 
 
+def render_sarif(report: dict[str, Any]) -> str:
+    """Export initial audit findings, including partial results on failure."""
+    results = []
+    for entry in report["files_audited"]:
+        for finding in entry["findings"]:
+            severity = finding["severity"]
+            location = {
+                "artifactLocation": {"uri": quote(entry["file"])},
+                "region": {"startLine": max(1, finding["line"])},
+            }
+            results.append({
+                "ruleId": finding["cwe"],
+                "level": {"LOW": "note", "MEDIUM": "warning"}.get(severity, "error"),
+                "message": {"text": finding["title"]},
+                "locations": [{"physicalLocation": location}],
+                "properties": {"severity": severity},
+            })
+    return json.dumps({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "Deadfall Shield"}},
+            "invocations": [{"executionSuccessful": not bool(report.get("error"))}],
+            "results": results,
+        }],
+    }, indent=2) + "\n"
+
+
+def ci_summary(report: dict[str, Any]) -> str:
+    status = "ERROR" if report.get("error") else ("PASS" if report["ok"] else "ACTION_REQUIRED")
+    return (f"**Deadfall Shield** `{status}` · {len(report['files_audited'])} files · "
+            f"{report['actionable_findings_after']} actionable")
+
+
 def render_markdown_report(report: dict[str, Any]) -> str:
     lines = [
         "# Deadfall Shield Security Audit & Remediation Report",
+        "",
+        ci_summary(report),
         "",
         f"- **Mode:** `{report['mode']}` (`apply={report['applied']}`)",
         f"- **Repository:** `{report['repo']}`",
@@ -2699,7 +2737,11 @@ def execute_shield(
     stream: bool,
     quiet: bool,
     skip_reaudit: bool = False,
+    workers: int = 2,
+    sarif_out: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    if not 1 <= workers <= 8:
+        raise ValueError("workers must be between 1 and 8")
     t_start = time.perf_counter()
     _validate_gateway_url(gateway_url)
     if mode == "patch" and apply_patches and skip_reaudit:
@@ -2752,9 +2794,17 @@ def execute_shield(
         d_cf = dname.casefold()
         return d_cf in EXCLUDED_DIRS_CF or any(fnmatch.fnmatch(d_cf, pat.casefold()) for pat in EXCLUDED_FILE_GLOBS)
 
+    def is_git_marker(marker: Path) -> bool:
+        # Some workspaces mount empty read-only .git placeholders above /tmp
+        # projects. Keep those paths protected, but they cannot be worktrees.
+        if marker.parent != root_real and os.path.ismount(marker) and not os.access(marker, os.W_OK):
+            with os.scandir(marker) as entries:
+                return next(entries, None) is not None
+        return True
+
     excl_bases: list[Path] = [root_real]
     for _anc_ex in (root_real, *root_real.parents):
-        if os.path.lexists(_anc_ex / ".git") and _anc_ex not in excl_bases:
+        if os.path.lexists(_anc_ex / ".git") and _anc_ex not in excl_bases and is_git_marker(_anc_ex / ".git"):
             excl_bases.append(_anc_ex)
     excl_case_insensitive = False
     for _ci_cand in (*excl_bases, *root_real.parents):
@@ -2806,6 +2856,12 @@ def execute_shield(
         return False
 
     planned_report_targets = [json_path, md_path] + ([patch_file] if mode == "patch" else [])
+    if sarif_out is not None:
+        planned_report_targets.append(sarif_out)
+
+    def sarif_writes(data: dict[str, Any]) -> list[tuple[Path, str]]:
+        return [(sarif_out, render_sarif(data))] if sarif_out is not None else []
+
     walk_needed_ancestors: set[Path] = set()
     for wt in files:
         for cand_wt in (Path(os.path.normpath(os.path.abspath(str(wt)))), wt.resolve(strict=False)):
@@ -2920,7 +2976,7 @@ def execute_shield(
         or os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
     )
     dotgit_ancs = [anc / ".git" for anc in (root_real, *root_real.parents) if os.path.lexists(anc / ".git")]
-    has_dotgit_anc = bool(dotgit_ancs)
+    has_dotgit_anc = any(is_git_marker(marker) for marker in dotgit_ancs)
     def _is_bare_git_here(cand_dir: Path) -> bool:
         return _is_bare_git_dir_nofollow(
             cand_dir,
@@ -4041,6 +4097,7 @@ def execute_shield(
                 [
                     (json_path, json.dumps(cmd_err_report, indent=2, allow_nan=False) + "\n"),
                     (md_path, render_markdown_report(cmd_err_report)),
+                    *sarif_writes(cmd_err_report),
                 ],
                 remove_paths=[patch_file],
             )
@@ -4072,6 +4129,7 @@ def execute_shield(
             [
                 (json_path, json.dumps(err_report, indent=2, allow_nan=False) + "\n"),
                 (md_path, render_markdown_report(err_report)),
+                *sarif_writes(err_report),
             ],
             remove_paths=[patch_file] if mode == "patch" else None,
         )
@@ -4104,6 +4162,7 @@ def execute_shield(
             [
                 (json_path, json.dumps(trunc_report, indent=2, allow_nan=False) + "\n"),
                 (md_path, render_markdown_report(trunc_report)),
+                *sarif_writes(trunc_report),
             ],
             remove_paths=[patch_file] if mode == "patch" else None,
         )
@@ -4154,6 +4213,7 @@ def execute_shield(
                 [
                     (json_path, json.dumps(base_err_report, indent=2, allow_nan=False) + "\n"),
                     (md_path, render_markdown_report(base_err_report)),
+                    *sarif_writes(base_err_report),
                 ],
                 remove_paths=[patch_file],
             )
@@ -4238,72 +4298,86 @@ def execute_shield(
         finally:
             os.close(chk_fd)
 
-    for fpath, rel, code in preloaded_audit_files:
-        if not quiet:
-            banner(f"OVERWATCH AUDIT · {rel} ({TRIAGE_MODEL})", MAGENTA)
+    parallel = workers > 1 and len(preloaded_audit_files) > 1
+
+    def triage(rel: str, code: str) -> tuple[Any, ...]:
         prompt = build_audit_prompt(rel, code, mode="initial")
-        try:
-            raw_out, dt_triage, usage = call_deadfall(
-                resolved_key,
-                TRIAGE_MODEL,
-                [
-                    {"role": "system", "content": "You are Deadfall Active-Defense Overwatch. Output ONLY strict RFC-8259 JSON matching the requested schema."},
-                    {"role": "user", "content": prompt},
-                ],
-                gateway_url=gateway_url,
-                max_tokens=1200,
-                stream=stream,
-                color=CYAN,
-                quiet=quiet,
-            )
-            obj = extract_json_object(raw_out)
-            findings, summary = normalize_audit_findings(obj, rel)
-        except (RuntimeError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeError, OSError, http.client.HTTPException) as exc:
-            if isinstance(exc, RuntimeError) and "X-Deadfall-ZDR" in str(exc):
-                raise
-            elapsed = round(time.perf_counter() - t_start, 2)
-            audit_err_report: dict[str, Any] = {
-                "schema": "DEADFALL_SHIELD_REPORT_V1",
-                "ok": False,
-                "error": f"initial_audit_error: {rel}: {type(exc).__name__}: {exc}",
-                "mode": mode,
-                "applied": False,
-                "applied_files": [],
-                "repo": str(root_real),
-                "gateway": gateway_url,
-                "triage_model": TRIAGE_MODEL,
-                "remediation_model": REMED_MODEL,
-                "min_severity": min_severity,
-                "elapsed_s": elapsed,
-                "baseline_tests_ok": baseline_tests_ok,
-                "actionable_findings_before": len(filter_findings_by_severity(all_findings_before, min_severity)),
-                "actionable_findings_after": len(filter_findings_by_severity(all_findings_before, min_severity)),
-                "files_audited": files_audited,
-                "files_skipped": skipped,
-                "patches": [],
-            }
-            err_exp_bytes = {root_real / Path(r): b for r, b in audited_orig_bytes.items()}
-            err_exp_ident = {root_real / Path(r): i for r, i in audited_orig_ident.items()}
-            atomic_commit_paths(
-                [
-                    (json_path, json.dumps(audit_err_report, indent=2, allow_nan=False) + "\n"),
-                    (md_path, render_markdown_report(audit_err_report)),
-                ],
-                expected_orig_bytes=err_exp_bytes or None,
-                expected_orig_ident=err_exp_ident or None,
-                remove_paths=[patch_file] if mode == "patch" else None,
-            )
-            return 2, audit_err_report
-        files_audited.append(
-            {
-                "file": rel,
-                "triage_dt_s": round(dt_triage, 2),
-                "usage": usage,
-                "summary": summary,
-                "findings": findings,
-            }
+        raw_out, dt_triage, usage = call_deadfall(
+            resolved_key,
+            TRIAGE_MODEL,
+            [
+                {"role": "system", "content": "You are Deadfall Active-Defense Overwatch. Output ONLY strict RFC-8259 JSON matching the requested schema."},
+                {"role": "user", "content": prompt},
+            ],
+            gateway_url=gateway_url,
+            max_tokens=1200,
+            stream=stream,
+            color=CYAN,
+            quiet=quiet or parallel,
         )
-        all_findings_before.extend(findings)
+        obj = extract_json_object(raw_out)
+        findings, summary = normalize_audit_findings(obj, rel)
+        return dt_triage, usage, findings, summary
+
+    # Keep at most one batch in flight. Only the coordinator mutates reports.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for offset in range(0, len(preloaded_audit_files), workers):
+            batch = preloaded_audit_files[offset:offset + workers]
+            pending = []
+            for _, rel, code in batch:
+                if not quiet:
+                    banner(f"OVERWATCH AUDIT · {rel} ({TRIAGE_MODEL})", MAGENTA)
+                pending.append((rel, pool.submit(triage, rel, code)))
+            for rel, future in pending:
+                try:
+                    dt_triage, usage, findings, summary = future.result()
+                except (RuntimeError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeError, OSError, http.client.HTTPException) as exc:
+                    if isinstance(exc, RuntimeError) and "X-Deadfall-ZDR" in str(exc):
+                        raise
+                    elapsed = round(time.perf_counter() - t_start, 2)
+                    audit_err_report: dict[str, Any] = {
+                        "schema": "DEADFALL_SHIELD_REPORT_V1",
+                        "ok": False,
+                        "error": f"initial_audit_error: {rel}: {type(exc).__name__}: {exc}",
+                        "mode": mode,
+                        "applied": False,
+                        "applied_files": [],
+                        "repo": str(root_real),
+                        "gateway": gateway_url,
+                        "triage_model": TRIAGE_MODEL,
+                        "remediation_model": REMED_MODEL,
+                        "min_severity": min_severity,
+                        "elapsed_s": elapsed,
+                        "baseline_tests_ok": baseline_tests_ok,
+                        "actionable_findings_before": len(filter_findings_by_severity(all_findings_before, min_severity)),
+                        "actionable_findings_after": len(filter_findings_by_severity(all_findings_before, min_severity)),
+                        "files_audited": files_audited,
+                        "files_skipped": skipped,
+                        "patches": [],
+                    }
+                    err_exp_bytes = {root_real / Path(r): b for r, b in audited_orig_bytes.items()}
+                    err_exp_ident = {root_real / Path(r): i for r, i in audited_orig_ident.items()}
+                    atomic_commit_paths(
+                        [
+                            (json_path, json.dumps(audit_err_report, indent=2, allow_nan=False) + "\n"),
+                            (md_path, render_markdown_report(audit_err_report)),
+                            *sarif_writes(audit_err_report),
+                        ],
+                        expected_orig_bytes=err_exp_bytes or None,
+                        expected_orig_ident=err_exp_ident or None,
+                        remove_paths=[patch_file] if mode == "patch" else None,
+                    )
+                    return 2, audit_err_report
+                files_audited.append(
+                    {
+                        "file": rel,
+                        "triage_dt_s": round(dt_triage, 2),
+                        "usage": usage,
+                        "summary": summary,
+                        "findings": findings,
+                    }
+                )
+                all_findings_before.extend(findings)
 
     actionable_before = filter_findings_by_severity(all_findings_before, min_severity)
     patches_report: list[dict[str, Any]] = []
@@ -4637,6 +4711,7 @@ def execute_shield(
                 expected_apply_orig_ident[tgt_p] = audited_orig_ident[rel]
     for rt, rcontent in (
         [(json_path, json.dumps(report, indent=2, allow_nan=False) + "\n"), (md_path, render_markdown_report(report))]
+        + sarif_writes(report)
         + ([(patch_file, "\n".join(combined_diffs))] if publish_patch else [])
     ):
         if any(_paths_collide(rt, st) for st in seen_targets):
@@ -7894,6 +7969,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         tgt.add_argument("--files", nargs="+", help="Explicit relative file/dir paths inside --repo to audit")
         tgt.add_argument("--diff-base", help="Audit only files changed against this git ref (e.g., origin/main or HEAD~1)")
         sp.add_argument("--min-severity", default="HIGH", choices=["LOW", "MEDIUM", "HIGH", "CRITICAL"], help="Minimum severity threshold (default: HIGH)")
+        sp.add_argument("--workers", type=int, choices=range(1, 9), default=2, help="Concurrent initial audits (default: 2)")
+        sp.add_argument("--sarif-out", type=Path, help="Write SARIF 2.1.0 initial findings")
         sp.add_argument("--max-files", type=int, default=12, help="Maximum files to audit in one run (default: 12)")
         sp.add_argument("--out-dir", default="", help="Output directory for report.json, report.md, and verified.patch")
         sp.add_argument("--gateway-url", default=DEFAULT_GATEWAY_URL, help="Deadfall OpenAI-compatible chat completions URL")
@@ -7939,8 +8016,9 @@ def main(argv: list[str] | None = None) -> int:
         run_id = time.strftime("%Y%m%d_%H%M%S")
         out_dir = Path(args.out_dir) if args.out_dir else (DEFAULT_STATE_DIR / f"{args.command}_{run_id}")
 
-        rc, _ = execute_shield(
+        rc, result = execute_shield(
             mode=args.command,
+            workers=args.workers, sarif_out=args.sarif_out,
             repo_root=repo_root,
             explicit_files=args.files,
             diff_base=args.diff_base,
@@ -7957,6 +8035,8 @@ def main(argv: list[str] | None = None) -> int:
             quiet=args.quiet,
             skip_reaudit=bool(getattr(args, "skip_reaudit", False)),
         )
+        if args.sarif_out and not args.quiet:
+            print(ci_summary(result))
         return rc
     except Exception as exc:
         prog = _sanitize_terminal_text(ap.prog)
