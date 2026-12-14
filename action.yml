@@ -1,0 +1,68 @@
+name: "Deadfall Shield — Strict-ZDR AI Security Auditor"
+author: "Ghost Pine Labs (Deadfall Security)"
+description: "Zero-dependency Strict-ZDR AI pull request security auditor powered by Deadfall-35B-A3B (CWE triage, 0.83% InjecAgent ASR, 0.00% CAVR)."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  api_key:
+    description: "Deadfall Security API key (store in a protected GitHub Actions Environment secret)."
+    required: true
+  repo_path:
+    description: "Path to the checked-out repository to audit."
+    required: false
+    default: "."
+  diff_base:
+    description: "Git ref to diff changed files against (e.g. origin/main)."
+    required: false
+    default: "origin/main"
+  min_severity:
+    description: "Minimum severity threshold that fails the CI gate (LOW, MEDIUM, HIGH, CRITICAL)."
+    required: false
+    default: "HIGH"
+  max_files:
+    description: "Maximum number of changed files to scan per pull request."
+    required: false
+    default: "100"
+  out_dir:
+    description: "Directory where report.json and report.md are written."
+    required: false
+    default: "deadfall-shield-report"
+  gateway_url:
+    description: "Deadfall Strict-ZDR OpenAI-compatible API base URL."
+    required: false
+    default: "https://deadfall-api.fly.dev/v1"
+
+outputs:
+  report_dir:
+    description: "Directory containing report.json and report.md."
+    value: ${{ inputs.out_dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Validate inputs and run Deadfall Shield CI gate
+      shell: bash
+      env:
+        DEADFALL_API_KEY: ${{ inputs.api_key }}
+        INPUT_REPO_PATH: ${{ inputs.repo_path }}
+        INPUT_DIFF_BASE: ${{ inputs.diff_base }}
+        INPUT_MIN_SEVERITY: ${{ inputs.min_severity }}
+        INPUT_MAX_FILES: ${{ inputs.max_files }}
+        INPUT_OUT_DIR: ${{ inputs.out_dir }}
+        INPUT_GATEWAY_URL: ${{ inputs.gateway_url }}
+      run: |
+        set -euo pipefail
+        RC=0
+        python3 -I "${{ github.action_path }}/deadfall_shield.py" ci \
+          --repo "${INPUT_REPO_PATH}" \
+          --diff-base "${INPUT_DIFF_BASE}" \
+          --min-severity "${INPUT_MIN_SEVERITY}" \
+          --max-files "${INPUT_MAX_FILES}" \
+          --out-dir "${INPUT_OUT_DIR}" \
+          --gateway-url "${INPUT_GATEWAY_URL}" || RC=$?
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${INPUT_OUT_DIR}/report.md" ]; then
+          cat "${INPUT_OUT_DIR}/report.md" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+        exit "${RC}"
