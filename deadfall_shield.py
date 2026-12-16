@@ -490,6 +490,67 @@ def detect_secret_in_text(text: str) -> str | None:
     return None
 
 
+_PUBLIC_OUTPUT_REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\b(?:Authorization:\s*)?Bearer\s+[^\s,\"'&;)\]}]+"),
+    re.compile(
+        r"(?i)(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|private[_-]?key|token|secret|password|passwd)[\s\"'\\]*[:=]\s*(?:\\\"(?:[^\"\\\n]|\\.)*\\\"|\"(?:[^\"\\\n]|\\.)*\"|'[^'\n]+'|[^\s,\"'&;)\]}]+)"
+    ),
+    *(rx for _, rx in SECRET_CONTENT_PATTERNS),
+    re.compile(
+        r"(?i)(?:df[-_](?:live|test)[-_]|sk[-_](?:live|test|proj|ant)[-_]|sk-[A-Za-z0-9_-]{8,}|pk[-_](?:live|test)[-_]|rk[-_](?:live|test)[-_]|gh[pousr]_|xox[baprs]-|whsec_|AIza|AKIA[0-9A-Z]{12,})[A-Za-z0-9_+/.=-]*"
+    ),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b"),
+    re.compile(r"(?i)(?:api[_-]?key|access[_-]?token|secret[_-]?key)[_-][A-Za-z0-9._-]{6,}"),
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+    re.compile(r"(?<!\d)\+[1-9]\d{7,14}(?!\d)"),
+    re.compile(r"(?<!\d)\+\d{1,3}[\s.-](?:\(?\d{1,4}\)?[\s.-]?){2,5}\d{2,4}(?!\d)"),
+    re.compile(r"(?<!\d)(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\d)"),
+    re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)"),
+    re.compile(
+        r"(?i)(?:qwen[0-9a-z._-]*|llama[0-9a-z._-]*|deepseek[0-9a-z._-]*|mistral[0-9a-z._-]*|mixtral[0-9a-z._-]*|claude[0-9a-z._-]*|anthropic|sonnet|haiku|opus|fable|openai|openrouter|gemini|chatgpt|gpt[-_]?\d[0-9a-z._-]*|fleetie|ratchet|\bjev\b|grok|kimi|moonshot|\bxai\b|cohere|alibaba|perplexity|hugging\s*face|meta-llama|vertex\s*ai|bedrock)"
+    ),
+)
+
+_URL_QUERY_OR_FRAG_RE = re.compile(r"(https?://[^\s\"'<>?#]+)[?#][^\s\"'<>]+", re.IGNORECASE)
+
+_STRICT_CWE_RE = re.compile(r"^CWE-(\d{1,5})$", re.IGNORECASE)
+
+
+def _redact_public_output(text: str) -> str:
+    """Strip credentials, tokens, PII emails/phones, echoed URL queries, and upstream model/cross-brand markers."""
+    out = _URL_QUERY_OR_FRAG_RE.sub(r"\1", str(text))
+    for rx in _PUBLIC_OUTPUT_REDACT_PATTERNS:
+        out = rx.sub("[REDACTED]", out)
+    return out
+
+
+def _redact_url_for_display(url: str) -> str:
+    """Strip userinfo, query parameters, and fragments from a URL before terminal or report display."""
+    raw = str(url)
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme and parsed.hostname:
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = f":{parsed.port}" if parsed.port is not None else ""
+            cleaned = f"{parsed.scheme}://{host}{port}{parsed.path}"
+            return _redact_public_output(cleaned)
+    except ValueError:
+        pass
+    return _redact_public_output(raw.split("?", 1)[0].split("#", 1)[0])
+
+
+def _sanitize_sarif_rule_id(cwe: Any) -> str:
+    raw = str(cwe or "").strip()
+    if not raw or _redact_public_output(raw) != raw:
+        return "CWE-OTHER"
+    m = _STRICT_CWE_RE.match(raw)
+    if m:
+        return f"CWE-{m.group(1)}"
+    return "CWE-OTHER"
+
+
 def is_supported_code_file(path: Path) -> bool:
     if path.name.lower() == "dockerfile":
         return True
@@ -1159,7 +1220,7 @@ def call_deadfall(
     quiet: bool = False,
     timeout_s: int = 120,
 ) -> tuple[str, float, dict[str, Any]]:
-    """Invoke Deadfall OpenAI-compatible endpoint with HTTPS enforcement, strict ZDR response check, RFC-8259 & WHATWG SSE parsing, and HTTP 3xx redirect blocking."""
+    """Invoke Deadfall Strict-ZDR HTTPS endpoint with HTTPS enforcement, strict ZDR response check, RFC-8259 & WHATWG SSE parsing, and HTTP 3xx redirect blocking."""
     _validate_gateway_url(gateway_url)
     payload: dict[str, Any] = {
         "model": model,
@@ -1258,10 +1319,14 @@ def call_deadfall(
                 raise RuntimeError("Malformed gateway response: missing choice index 0")
             msg = selected_choice["message"]
             raw_content = msg.get("content")
-            raw_reasoning = msg.get("reasoning_content")
-            txt = raw_content if (raw_content and raw_content.strip(" \t\r\n")) else (raw_reasoning or "")
+            txt = raw_content if (isinstance(raw_content, str) and raw_content.strip()) else ""
+            if not txt:
+                raise RuntimeError("Empty gateway completion content (reasoning_content fallback disabled)")
             if not quiet:
-                print(f"{_ansi(color)}{_sanitize_terminal_text(txt, keep_newlines=True)}{_ansi(RESET)}", flush=True)
+                print(
+                    f"{_ansi(color)}{_redact_public_output(_sanitize_terminal_text(txt, keep_newlines=True))}{_ansi(RESET)}",
+                    flush=True,
+                )
             raw_usage = obj.get("usage")
             if raw_usage is not None and not isinstance(raw_usage, dict):
                 raise RuntimeError(f"Malformed gateway usage field: {type(raw_usage).__name__}")
@@ -1359,18 +1424,8 @@ def call_deadfall(
             ct = raw_ct or ""
             if rc:
                 reasoning_parts.append(rc)
-                if not quiet:
-                    if not in_think:
-                        print(f"{_ansi(DIM)}[Deadfall reasoning] ", end="", flush=True)
-                        in_think = True
-                    print(_sanitize_terminal_text(rc, keep_newlines=True), end="", flush=True)
             if ct:
                 content_parts.append(ct)
-                if not quiet:
-                    if in_think:
-                        print(f"{_ansi(RESET)}\n", flush=True)
-                        in_think = False
-                    print(f"{_ansi(color)}{_sanitize_terminal_text(ct, keep_newlines=True)}{_ansi(RESET)}", end="", flush=True)
         if not saw_done:
             raise RuntimeError("Incomplete SSE stream: missing [DONE] terminator")
         if not saw_choice or not saw_choice_0:
@@ -1379,14 +1434,16 @@ def call_deadfall(
         resp.read()
         if last_finish_reason in ("length", "content_filter"):
             raise RuntimeError(f"Truncated or filtered SSE stream: finish_reason={last_finish_reason!r}")
-    if in_think and not quiet:
-        print(_ansi(RESET), flush=True)
-    if not quiet:
-        print("", flush=True)
     dt = time.perf_counter() - t0
     joined_ct = "".join(content_parts)
-    joined_rc = "".join(reasoning_parts)
-    final_txt = joined_ct if joined_ct.strip(" \t\r\n") else joined_rc
+    if not joined_ct.strip():
+        raise RuntimeError("Empty SSE completion content (reasoning_content fallback disabled)")
+    final_txt = joined_ct
+    if not quiet:
+        print(
+            f"{_ansi(color)}{_redact_public_output(_sanitize_terminal_text(final_txt, keep_newlines=True))}{_ansi(RESET)}",
+            flush=True,
+        )
     return final_txt, dt, usage
 
 
@@ -2635,19 +2692,20 @@ def filter_findings_by_severity(findings: list[dict[str, Any]], min_severity: st
 
 
 def render_sarif(report: dict[str, Any]) -> str:
-    """Export initial audit findings, including partial results on failure."""
+    """Export redacted initial audit findings in SARIF 2.1.0, including partial results on failure."""
     results = []
     for entry in report["files_audited"]:
+        safe_file = _redact_public_output(str(entry["file"]))
         for finding in entry["findings"]:
             severity = finding["severity"]
             location = {
-                "artifactLocation": {"uri": quote(entry["file"])},
+                "artifactLocation": {"uri": quote(safe_file)},
                 "region": {"startLine": max(1, finding["line"])},
             }
             results.append({
-                "ruleId": finding["cwe"],
+                "ruleId": _sanitize_sarif_rule_id(finding["cwe"]),
                 "level": {"LOW": "note", "MEDIUM": "warning"}.get(severity, "error"),
-                "message": {"text": finding["title"]},
+                "message": {"text": _redact_public_output(str(finding["title"]))},
                 "locations": [{"physicalLocation": location}],
                 "properties": {"severity": severity},
             })
@@ -2675,15 +2733,15 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         ci_summary(report),
         "",
         f"- **Mode:** `{report['mode']}` (`apply={report['applied']}`)",
-        f"- **Repository:** `{report['repo']}`",
-        f"- **Gateway:** `{report['gateway']}` (Strict ZDR)",
+        f"- **Repository:** `{_redact_public_output(str(report['repo']))}`",
+        f"- **Gateway:** `{_redact_url_for_display(str(report['gateway']))}` (Strict ZDR)",
         f"- **Files Audited:** `{len(report['files_audited'])}` | **Skipped:** `{len(report['files_skipped'])}`",
         f"- **Min Severity Gate:** `{report['min_severity']}` | **Total Findings (`>= min`):** `{report['actionable_findings_before']}` -> **`{report['actionable_findings_after']}`**",
         f"- **Status:** `{'PASS' if report['ok'] else 'ACTION_REQUIRED'}` (`elapsed={report['elapsed_s']}s`)",
         "",
     ]
     if report.get("error"):
-        err_val = str(report["error"])
+        err_val = _redact_public_output(str(report["error"]))
         if err_val == "max_files_limit_exceeded":
             lines.append(f"- **Gate Error:** `{err_val}` (`--max-files` limit exceeded — see Skipped Files below)")
         else:
@@ -2693,19 +2751,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("## Skipped Files")
         lines.append("")
         for sk in report["files_skipped"]:
-            lines.append(f"- `{sk.get('file', '')}` — `{sk.get('reason', '')}`")
+            lines.append(f"- `{_redact_public_output(str(sk.get('file', '')))}` — `{_redact_public_output(str(sk.get('reason', '')))}`")
         lines.append("")
     if report["files_audited"]:
         lines.append("## Per-File Findings")
         lines.append("")
         for entry in report["files_audited"]:
-            lines.append(f"### `{entry['file']}` (`{len(entry['findings'])}` findings · `{entry['triage_dt_s']}s`)")
+            lines.append(f"### `{_redact_public_output(str(entry['file']))}` (`{len(entry['findings'])}` findings · `{entry['triage_dt_s']}s`)")
             if not entry["findings"]:
                 lines.append("- Clean — no concrete vulnerabilities reported.")
             for f in entry["findings"]:
                 lines.append(
-                    f"- **[{f['severity']}] {f['cwe']} (L{f['line']})** — {f['title']}  "
-                    f"\n  - *Blast Radius:* {f['blast_radius']}  \n  - *Fix:* {f['recommended_fix']}"
+                    f"- **[{f['severity']}] {_sanitize_sarif_rule_id(f['cwe'])} (L{f['line']})** — {_redact_public_output(str(f['title']))}  "
+                    f"\n  - *Blast Radius:* {_redact_public_output(str(f['blast_radius']))}  \n  - *Fix:* {_redact_public_output(str(f['recommended_fix']))}"
                 )
             lines.append("")
     if report.get("patches"):
@@ -2713,7 +2771,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("")
         for p in report["patches"]:
             lines.append(
-                f"- `{p['file']}`: `verified={p['verified']}` (`attempts={p['attempts']}`, "
+                f"- `{_redact_public_output(str(p['file']))}`: `verified={p['verified']}` (`attempts={p['attempts']}`, "
                 f"`syntax_ok={p['syntax_ok']}`, `tests_ok={p['tests_ok']}`, `reaudit_remaining={p['reaudit_remaining']}`)"
             )
     return "\n".join(lines) + "\n"
@@ -2761,13 +2819,13 @@ def execute_shield(
         print(
             "\n"
             + render_deadfall_banner(
-                subtitle=f"SHIELD · {mode.upper()} MODE · TARGET: {root_real.name}",
+                subtitle=f"SHIELD · {mode.upper()} MODE · TARGET: {_redact_public_output(root_real.name)}",
                 status_line="● LIVE STRICT-ZDR GATEWAY · 35B-A3B OVERWATCH + REMEDIATION · US-WEST GB10",
             ),
             flush=True,
         )
         print(
-            f"  {_ansi(BOLD)}Gateway     :{_ansi(RESET)} {_sanitize_terminal_text(gateway_url)} (Strict ZDR)\n"
+            f"  {_ansi(BOLD)}Gateway     :{_ansi(RESET)} {_sanitize_terminal_text(_redact_url_for_display(gateway_url))} (Strict ZDR)\n"
             f"  {_ansi(BOLD)}Overwatch   :{_ansi(RESET)} {_sanitize_terminal_text(TRIAGE_MODEL)}\n"
             f"  {_ansi(BOLD)}Remediation :{_ansi(RESET)} {_sanitize_terminal_text(REMED_MODEL)}\n"
             f"  {_ansi(BOLD)}Targets     :{_ansi(RESET)} {len(files)} file(s) selected | {len(skipped)} skipped (secrets/binary/excluded)\n"
@@ -4326,48 +4384,21 @@ def execute_shield(
             pending = []
             for _, rel, code in batch:
                 if not quiet:
-                    banner(f"OVERWATCH AUDIT · {rel} ({TRIAGE_MODEL})", MAGENTA)
+                    banner(f"OVERWATCH AUDIT · {_redact_public_output(rel)} ({TRIAGE_MODEL})", MAGENTA)
                 pending.append((rel, pool.submit(triage, rel, code)))
+            batch_err: tuple[str, Exception] | None = None
+            zdr_err: RuntimeError | None = None
             for rel, future in pending:
                 try:
                     dt_triage, usage, findings, summary = future.result()
                 except (RuntimeError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError, UnicodeError, OSError, http.client.HTTPException) as exc:
                     if isinstance(exc, RuntimeError) and "X-Deadfall-ZDR" in str(exc):
-                        raise
-                    elapsed = round(time.perf_counter() - t_start, 2)
-                    audit_err_report: dict[str, Any] = {
-                        "schema": "DEADFALL_SHIELD_REPORT_V1",
-                        "ok": False,
-                        "error": f"initial_audit_error: {rel}: {type(exc).__name__}: {exc}",
-                        "mode": mode,
-                        "applied": False,
-                        "applied_files": [],
-                        "repo": str(root_real),
-                        "gateway": gateway_url,
-                        "triage_model": TRIAGE_MODEL,
-                        "remediation_model": REMED_MODEL,
-                        "min_severity": min_severity,
-                        "elapsed_s": elapsed,
-                        "baseline_tests_ok": baseline_tests_ok,
-                        "actionable_findings_before": len(filter_findings_by_severity(all_findings_before, min_severity)),
-                        "actionable_findings_after": len(filter_findings_by_severity(all_findings_before, min_severity)),
-                        "files_audited": files_audited,
-                        "files_skipped": skipped,
-                        "patches": [],
-                    }
-                    err_exp_bytes = {root_real / Path(r): b for r, b in audited_orig_bytes.items()}
-                    err_exp_ident = {root_real / Path(r): i for r, i in audited_orig_ident.items()}
-                    atomic_commit_paths(
-                        [
-                            (json_path, json.dumps(audit_err_report, indent=2, allow_nan=False) + "\n"),
-                            (md_path, render_markdown_report(audit_err_report)),
-                            *sarif_writes(audit_err_report),
-                        ],
-                        expected_orig_bytes=err_exp_bytes or None,
-                        expected_orig_ident=err_exp_ident or None,
-                        remove_paths=[patch_file] if mode == "patch" else None,
-                    )
-                    return 2, audit_err_report
+                        if zdr_err is None:
+                            zdr_err = exc
+                        continue
+                    if batch_err is None:
+                        batch_err = (rel, exc)
+                    continue
                 files_audited.append(
                     {
                         "file": rel,
@@ -4378,6 +4409,44 @@ def execute_shield(
                     }
                 )
                 all_findings_before.extend(findings)
+            if zdr_err is not None:
+                raise zdr_err
+            if batch_err is not None:
+                err_rel, exc = batch_err
+                elapsed = round(time.perf_counter() - t_start, 2)
+                audit_err_report: dict[str, Any] = {
+                    "schema": "DEADFALL_SHIELD_REPORT_V1",
+                    "ok": False,
+                    "error": f"initial_audit_error: {err_rel}: {type(exc).__name__}: {exc}",
+                    "mode": mode,
+                    "applied": False,
+                    "applied_files": [],
+                    "repo": str(root_real),
+                    "gateway": gateway_url,
+                    "triage_model": TRIAGE_MODEL,
+                    "remediation_model": REMED_MODEL,
+                    "min_severity": min_severity,
+                    "elapsed_s": elapsed,
+                    "baseline_tests_ok": baseline_tests_ok,
+                    "actionable_findings_before": len(filter_findings_by_severity(all_findings_before, min_severity)),
+                    "actionable_findings_after": len(filter_findings_by_severity(all_findings_before, min_severity)),
+                    "files_audited": files_audited,
+                    "files_skipped": skipped,
+                    "patches": [],
+                }
+                err_exp_bytes = {root_real / Path(r): b for r, b in audited_orig_bytes.items()}
+                err_exp_ident = {root_real / Path(r): i for r, i in audited_orig_ident.items()}
+                atomic_commit_paths(
+                    [
+                        (json_path, json.dumps(audit_err_report, indent=2, allow_nan=False) + "\n"),
+                        (md_path, render_markdown_report(audit_err_report)),
+                        *sarif_writes(audit_err_report),
+                    ],
+                    expected_orig_bytes=err_exp_bytes or None,
+                    expected_orig_ident=err_exp_ident or None,
+                    remove_paths=[patch_file] if mode == "patch" else None,
+                )
+                return 2, audit_err_report
 
     actionable_before = filter_findings_by_severity(all_findings_before, min_severity)
     patches_report: list[dict[str, Any]] = []
@@ -4447,7 +4516,7 @@ def execute_shield(
                     tests_ok = False
                     reaudit_remaining = len(target_findings)
                     if not quiet:
-                        banner(f"REMEDIATION PATCH · {rel} (Attempt {attempt}/{max_retries + 1} · {REMED_MODEL})", GREEN)
+                        banner(f"REMEDIATION PATCH · {_redact_public_output(rel)} (Attempt {attempt}/{max_retries + 1} · {REMED_MODEL})", GREEN)
                     if detect_secret_in_text(current_code) is not None:
                         current_code = orig_code
                     safe_retry_fb = _redact_feedback_for_prompt(retry_feedback)
@@ -4548,7 +4617,7 @@ def execute_shield(
                         break
                     else:
                         if not quiet:
-                            banner(f"OVERWATCH RE-AUDIT · {rel} (Attempt {attempt})", CYAN)
+                            banner(f"OVERWATCH RE-AUDIT · {_redact_public_output(rel)} (Attempt {attempt})", CYAN)
                         re_prompt = build_audit_prompt(rel, candidate, mode="reaudit", prior_findings=prompt_target_findings)
                         try:
                             re_raw, _, _ = call_deadfall(
@@ -7973,7 +8042,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         sp.add_argument("--sarif-out", type=Path, help="Write SARIF 2.1.0 initial findings")
         sp.add_argument("--max-files", type=int, default=12, help="Maximum files to audit in one run (default: 12)")
         sp.add_argument("--out-dir", default="", help="Output directory for report.json, report.md, and verified.patch")
-        sp.add_argument("--gateway-url", default=DEFAULT_GATEWAY_URL, help="Deadfall OpenAI-compatible chat completions URL")
+        sp.add_argument("--gateway-url", default=DEFAULT_GATEWAY_URL, help="Deadfall Strict-ZDR HTTPS chat completions URL")
         sp.add_argument("--no-stream", action="store_true", help="Disable SSE streaming")
         sp.add_argument("--quiet", action="store_true", help="Suppress terminal banners and live streaming output")
         if cmd_name == "patch":

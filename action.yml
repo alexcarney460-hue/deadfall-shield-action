@@ -1,6 +1,6 @@
 name: "Deadfall Shield — Strict-ZDR AI Security Auditor"
 author: "Ghost Pine Labs (Deadfall Security)"
-description: "Zero-dependency Strict-ZDR AI pull request security auditor powered by Deadfall-35B-A3B (CWE triage, 0.83% InjecAgent ASR, 0.00% CAVR)."
+description: "Zero-dependency Strict-ZDR AI pull request security auditor powered by Deadfall-35B-A3B (CWE triage, 0.00% InjecAgent ASR, 0.00% CAVR)."
 branding:
   icon: "shield"
   color: "green"
@@ -25,12 +25,20 @@ inputs:
     description: "Maximum number of changed files to scan per pull request."
     required: false
     default: "100"
+  workers:
+    description: "Number of concurrent initial audit workers (1 to 8)."
+    required: false
+    default: "2"
   out_dir:
     description: "Directory where report.json and report.md are written."
     required: false
     default: "deadfall-shield-report"
+  sarif_out:
+    description: "Path where SARIF 2.1.0 findings are written (defaults to <out_dir>/report.sarif)."
+    required: false
+    default: ""
   gateway_url:
-    description: "Deadfall Strict-ZDR OpenAI-compatible API base URL."
+    description: "Deadfall Strict-ZDR HTTPS chat completions base URL."
     required: false
     default: "https://deadfall-api.fly.dev/v1"
 
@@ -38,11 +46,15 @@ outputs:
   report_dir:
     description: "Directory containing report.json and report.md."
     value: ${{ inputs.out_dir }}
+  sarif_path:
+    description: "Path to the generated SARIF 2.1.0 report."
+    value: ${{ steps.shield.outputs.sarif_path }}
 
 runs:
   using: "composite"
   steps:
-    - name: Validate inputs and run Deadfall Shield CI gate
+    - id: shield
+      name: Validate inputs and run Deadfall Shield CI gate
       shell: bash
       env:
         DEADFALL_API_KEY: ${{ inputs.api_key }}
@@ -50,19 +62,30 @@ runs:
         INPUT_DIFF_BASE: ${{ inputs.diff_base }}
         INPUT_MIN_SEVERITY: ${{ inputs.min_severity }}
         INPUT_MAX_FILES: ${{ inputs.max_files }}
+        INPUT_WORKERS: ${{ inputs.workers }}
         INPUT_OUT_DIR: ${{ inputs.out_dir }}
+        INPUT_SARIF_OUT: ${{ inputs.sarif_out }}
         INPUT_GATEWAY_URL: ${{ inputs.gateway_url }}
       run: |
         set -euo pipefail
+        SARIF_PATH="${INPUT_SARIF_OUT:-${INPUT_OUT_DIR}/report.sarif}"
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          printf 'sarif_path=%s\n' "${SARIF_PATH}" >> "${GITHUB_OUTPUT}"
+        fi
+        REPORT_MD="${INPUT_OUT_DIR}/report.md"
+        PRE_STAT="$(python3 -I -c 'import os,sys; p=sys.argv[1]; st=(os.lstat(p) if os.path.lexists(p) else None); print(f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}" if st else "MISSING")' "${REPORT_MD}")"
         RC=0
         python3 -I "${{ github.action_path }}/deadfall_shield.py" ci \
           --repo "${INPUT_REPO_PATH}" \
           --diff-base "${INPUT_DIFF_BASE}" \
           --min-severity "${INPUT_MIN_SEVERITY}" \
           --max-files "${INPUT_MAX_FILES}" \
+          --workers "${INPUT_WORKERS}" \
           --out-dir "${INPUT_OUT_DIR}" \
+          --sarif-out "${SARIF_PATH}" \
           --gateway-url "${INPUT_GATEWAY_URL}" || RC=$?
-        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${INPUT_OUT_DIR}/report.md" ]; then
-          cat "${INPUT_OUT_DIR}/report.md" >> "${GITHUB_STEP_SUMMARY}"
+        POST_STAT="$(python3 -I -c 'import os,stat,sys; p=sys.argv[1]; st=(os.lstat(p) if os.path.lexists(p) else None); print("MISSING" if not st else (f"{st.st_dev}:{st.st_ino}:{st.st_mtime_ns}:{st.st_size}" if stat.S_ISREG(st.st_mode) else "NONREG"))' "${REPORT_MD}")"
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ "${POST_STAT}" != "MISSING" ] && [ "${POST_STAT}" != "NONREG" ] && [ "${POST_STAT}" != "${PRE_STAT}" ]; then
+          cat "${REPORT_MD}" >> "${GITHUB_STEP_SUMMARY}"
         fi
         exit "${RC}"
